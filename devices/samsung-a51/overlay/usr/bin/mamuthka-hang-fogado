@@ -2,14 +2,28 @@
 # Mamuthka linux – Galaxy A51: hálózati hang (RTP, a laptop „tiktok-zene”
 # kimenete) → UAC2-gadget (a host felé „USB-mikrofon”).
 #
-#   mamuthka-hang-fogado [port]     (felhasználóként, a futó PipeWire mellé)
+#   mamuthka-hang-fogado <laptop-IP|név> [port]
+#       (felhasználóként, a futó PipeWire mellé; a tűzfalszabályhoz sudo kell)
+#
+# Biztonság: csak a wlan0 saját címén figyel (nem 0.0.0.0), és egy saját
+# iptables-lánc (MAMUTHKA_HANG) csak a megadott feladótól engedi be a portra
+# érkező UDP-t, minden mást eldob; kilépéskor a szabályok törlődnek.
+# Nincs sess.ignore-ssrc: a fogadó az első adatfolyamhoz (SSRC) kötődik, ezért
+# ha a laptopon újraindul a küldő, ezt is indítsd újra.
 #
 # Előfeltétel: sudo mamuthka-usb-hang be [--csak-hang]  (létezik a UAC2-kártya).
 # A laptop oldala: a51-zene-kuldo.sh (PipeWire module-rtp-sink, L16 48 kHz).
 # A PipeWire rtp-source adaptív átmintavételezéssel követi a USB-órát (a
 # UAC2-kártya a meghajtó), így nincs lassú csúszás. Késleltetés ~40–60 ms.
 set -u
-PORT="${1:-46000}"
+KULDO="${1:-}"
+PORT="${2:-46000}"
+IFACE="${MAMUTHKA_HANG_IFACE:-wlan0}"
+[ -n "$KULDO" ] || { echo "Használat: $0 <laptop-IP|név> [port]" >&2; exit 2; }
+KULDO_IP="$(getent ahostsv4 "$KULDO" | awk 'NR==1 {print $1}')"
+[ -n "$KULDO_IP" ] || { echo "Nem található a küldő: $KULDO" >&2; exit 1; }
+SAJAT_IP="$(ip -4 -o addr show dev "$IFACE" | awk 'NR==1 {sub("/.*", "", $4); print $4}')"
+[ -n "$SAJAT_IP" ] || { echo "Nincs IPv4-cím a(z) $IFACE interfészen" >&2; exit 1; }
 LAT_MS="${MAMUTHKA_HANG_LATENCIA:-40}"
 
 # A UAC2-kártya PipeWire-kimenete (Audio/Sink, alsa.card_name = UAC2_Gadget).
@@ -22,7 +36,22 @@ for o in json.load(sys.stdin):
         print(p["node.name"]); break
 ')"
 [ -n "$sink" ] || { echo "Nincs UAC2-kimenet (előbb: sudo mamuthka-usb-hang be)" >&2; exit 1; }
-echo "UAC2-kimenet: $sink, RTP-port: $PORT, puffer: $LAT_MS ms"
+echo "UAC2-kimenet: $sink, figyel: $SAJAT_IP:$PORT, csak innen: $KULDO_IP, puffer: $LAT_MS ms"
+
+# Tűzfal: a portra csak a küldő UDP-je jöhet be (iptables-legacy, futásidejű).
+IPT="sudo iptables"
+fw_le() {
+	$IPT -D INPUT -p udp --dport "$PORT" -j MAMUTHKA_HANG 2>/dev/null
+	$IPT -F MAMUTHKA_HANG 2>/dev/null
+	$IPT -X MAMUTHKA_HANG 2>/dev/null
+}
+fw_le
+$IPT -N MAMUTHKA_HANG || { echo "iptables nem megy (sudo?) – nem indulok szűrés nélkül" >&2; exit 1; }
+$IPT -A MAMUTHKA_HANG -s "$KULDO_IP" -j ACCEPT
+$IPT -A MAMUTHKA_HANG -j DROP
+$IPT -I INPUT 1 -p udp --dport "$PORT" -j MAMUTHKA_HANG || { fw_le; exit 1; }
+trap 'fw_le' EXIT
+trap 'exit 130' INT TERM HUP
 
 conf="${XDG_RUNTIME_DIR:-/tmp}/mamuthka-hang-fogado.conf"
 cat > "$conf" <<EOF
@@ -38,10 +67,9 @@ context.modules = [
     { name = libpipewire-module-adapter }
     { name = libpipewire-module-rtp-source
         args = {
-            source.ip = "0.0.0.0"
+            source.ip = "$SAJAT_IP"
             source.port = $PORT
             sess.latency.msec = $LAT_MS
-            sess.ignore-ssrc = true
             stream.props = {
                 node.name = "laptop-zene-rtp"
                 node.description = "Laptop zene (RTP)"
@@ -52,4 +80,5 @@ context.modules = [
     }
 ]
 EOF
-exec pipewire -c "$conf"
+# Nem exec: a kilépéskor a trap törli a tűzfalszabályt.
+pipewire -c "$conf"
