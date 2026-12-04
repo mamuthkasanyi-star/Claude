@@ -1,0 +1,55 @@
+#!/bin/sh
+# Mamuthka linux – Galaxy A51: hálózati hang (RTP, a laptop „tiktok-zene”
+# kimenete) → UAC2-gadget (a host felé „USB-mikrofon”).
+#
+#   mamuthka-hang-fogado [port]     (felhasználóként, a futó PipeWire mellé)
+#
+# Előfeltétel: sudo mamuthka-usb-hang be [--csak-hang]  (létezik a UAC2-kártya).
+# A laptop oldala: a51-zene-kuldo.sh (PipeWire module-rtp-sink, L16 48 kHz).
+# A PipeWire rtp-source adaptív átmintavételezéssel követi a USB-órát (a
+# UAC2-kártya a meghajtó), így nincs lassú csúszás. Késleltetés ~40–60 ms.
+set -u
+PORT="${1:-46000}"
+LAT_MS="${MAMUTHKA_HANG_LATENCIA:-40}"
+
+# A UAC2-kártya PipeWire-kimenete (Audio/Sink, alsa.card_name = UAC2_Gadget).
+sink="$(pw-dump 2>/dev/null | python3 -c '
+import json, sys
+for o in json.load(sys.stdin):
+    p = (o.get("info") or {}).get("props") or {}
+    if p.get("media.class") == "Audio/Sink" and (
+        p.get("alsa.card_name") == "UAC2_Gadget" or "UAC2" in p.get("node.name", "")):
+        print(p["node.name"]); break
+')"
+[ -n "$sink" ] || { echo "Nincs UAC2-kimenet (előbb: sudo mamuthka-usb-hang be)" >&2; exit 1; }
+echo "UAC2-kimenet: $sink, RTP-port: $PORT, puffer: $LAT_MS ms"
+
+conf="${XDG_RUNTIME_DIR:-/tmp}/mamuthka-hang-fogado.conf"
+cat > "$conf" <<EOF
+context.properties = { log.level = 2 }
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}
+context.modules = [
+    { name = libpipewire-module-rt args = { nice.level = -11 } flags = [ ifexists nofail ] }
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-rtp-source
+        args = {
+            source.ip = "0.0.0.0"
+            source.port = $PORT
+            sess.latency.msec = $LAT_MS
+            sess.ignore-ssrc = true
+            stream.props = {
+                node.name = "laptop-zene-rtp"
+                node.description = "Laptop zene (RTP)"
+                target.object = "$sink"
+                node.dont-reconnect = true
+            }
+        }
+    }
+]
+EOF
+exec pipewire -c "$conf"

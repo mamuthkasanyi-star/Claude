@@ -3,7 +3,8 @@ name: Mamuthka linux – Galaxy A51 build
 on:
   workflow_dispatch:
   push:
-    branches: [claude/remote-control-wo3lxh]
+    # claude/a51-uac2-hang: csak build + artefakt, a release-t NEM írja felül.
+    branches: [claude/remote-control-wo3lxh, claude/a51-uac2-hang]
     tags: ['v*']
     paths-ignore: ['**.md']
 
@@ -118,7 +119,19 @@ jobs:
           } > $R/manifest.txt
           cat $R/SHA256SUMS $R/manifest.txt
           ls -la $R
+      - name: Kiadási fájlok artefaktként (mellékágon ez az egyetlen kimenet)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release
+          compression-level: 0
+          path: |
+            out/samsung-a51/release/boot.img
+            out/samsung-a51/release/recovery.img
+            out/samsung-a51/release/kernel-config.txt
+            out/samsung-a51/release/SHA256SUMS
+            out/samsung-a51/release/manifest.txt
       - name: GitHub Release
+        if: github.ref == 'refs/heads/claude/remote-control-wo3lxh' || startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'a51-teszt' }}

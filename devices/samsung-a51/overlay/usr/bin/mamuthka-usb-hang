@@ -1,0 +1,210 @@
+#!/bin/sh
+# Mamuthka linux – Galaxy A51: „USB-mikrofon” mód (USB Audio Class 2).
+#
+#   mamuthka-usb-hang be [--csak-hang]   g_ether le az UDC-ről, helyette configfs
+#                                        kompozit: ECM (usb0, 172.16.42.1) + UAC2;
+#                                        --csak-hang: csak UAC2 (Android hosthoz)
+#   mamuthka-usb-hang ki                 configfs le, a beépített g_ether vissza
+#                                        (= a bootkori állapot)
+#   mamuthka-usb-hang allapot            mi foglalja az UDC-t, van-e UAC2-kártya
+#   mamuthka-usb-hang ujracsatlakozas    b_sess 0→1 (mintha kihúznád-bedugnád)
+#
+# Alapból (bootkor) SEMMI nem változik: a beépített g_ether foglalja az UDC-t,
+# ahogy eddig. Ehhez a szkripthez a 0018-as kernelpatch (udc_bound paraméter)
+# és CONFIG_USB_CONFIGFS_F_UAC2=y kell; ha bármelyik hiányzik, a szkript
+# semmit nem kapcsol át.
+#
+# Biztonsági szabályok (hibak.txt 54., patches/0006, 0008):
+#   - a configfs functions/*/ifname attribútumot SOHA nem olvassuk;
+#   - a gadgetet csak egyszer hozzuk létre, utána csak UDC be/ki; funkciót nem
+#     unlinkelünk és nem rmdir-elünk (a Samsung configfs ritkán járt ága);
+#   - a két mód (teljes / csak-hang) külön gadget-könyvtár;
+#   - minden lépés a kernelnaplóba is (pstore: összeomlásnál látszik, hol).
+#
+# A telefon ALSA-eszköze: hw:UAC2Gadget (lejátszás = a host felé „mikrofon”,
+# 48 kHz, S16_LE, 2 csatorna). A 4.14-es f_uac2 mindig kétirányú, ezért a
+# host egy USB-headsetet lát (be- és kimenettel).
+set -u
+
+CFG=/sys/kernel/config/usb_gadget
+PARAM=/sys/module/g_ether/parameters/udc_bound
+LOCK=/run/mamuthka-usb-hang.lock
+NETSVC=mamuthka-usb-network.service
+
+km() { echo "mamuthka-usb-hang: $*" > /dev/kmsg 2>/dev/null; }
+say() { echo "mamuthka-usb-hang: $*"; km "$*"; }
+die() { echo "mamuthka-usb-hang: HIBA: $*" >&2; km "HIBA: $*"; exit 1; }
+
+udc_name() { ls /sys/class/udc 2>/dev/null | head -1; }
+udc_owner() { cat "/sys/class/udc/$(udc_name)/function" 2>/dev/null; }
+
+# Az USB-gadget hálózati interfésze (ugyanúgy, mint az initramfs/usb-network:
+# /sys/class/net/*/device → …/gadget). Kimenet: név vagy üres.
+gadget_iface() {
+	for d in /sys/class/net/*; do
+		[ -e "$d" ] || continue
+		case "$(readlink -f "$d/device" 2>/dev/null)" in
+			*/gadget) echo "${d##*/}"; return 0 ;;
+		esac
+	done
+	return 1
+}
+
+wait_iface_gone() {
+	n=0
+	while [ $n -lt 50 ] && gadget_iface >/dev/null; do n=$((n + 1)); sleep 0.1; done
+	! gadget_iface >/dev/null
+}
+
+wait_iface() {
+	n=0
+	while [ $n -lt 50 ] && ! gadget_iface >/dev/null; do n=$((n + 1)); sleep 0.1; done
+	gadget_iface >/dev/null
+}
+
+restart_net() {
+	# A dnsmasq --bind-interfaces a régi usb0-hoz kötött: újraindítás kell,
+	# ez teszi fel újra a 172.16.42.1-et is.
+	systemctl restart "$NETSVC" 2>/dev/null || say "a $NETSVC újraindítása nem sikerült"
+}
+
+uac2_card() { awk '/UAC2_Gadget|UAC2Gadget/ { print $1; exit }' /proc/asound/cards 2>/dev/null; }
+
+# Gadget létrehozása (csak ha még nincs). $1 = könyvtárnév, $2 = 1: ECM is.
+make_gadget() {
+	G="$CFG/$1"
+	[ -d "$G/configs/c.1" ] && return 0
+	say "configfs gadget létrehozása: $1 (ECM=$2)"
+	mkdir -p "$G" || return 1
+	# Linux Foundation „Multifunction Composite Gadget”; így a host nem
+	# keveri össze a g_ether (04e8:685d) gyorsítótárazott kötéseivel.
+	echo 0x1d6b > "$G/idVendor"
+	if [ "$2" = 1 ]; then echo 0x0104 > "$G/idProduct"; else echo 0x0105 > "$G/idProduct"; fi
+	echo 0x0200 > "$G/bcdUSB"
+	echo 0x0100 > "$G/bcdDevice"
+	# IAD (az ECM és az UAC2 is interfész-asszociációt használ)
+	echo 0xEF > "$G/bDeviceClass"
+	echo 0x02 > "$G/bDeviceSubClass"
+	echo 0x01 > "$G/bDeviceProtocol"
+	mkdir -p "$G/strings/0x409"
+	echo "Mamuthka" > "$G/strings/0x409/manufacturer"
+	echo "Mamuthka USB-mikrofon" > "$G/strings/0x409/product"
+	echo "mamuthka-hang" > "$G/strings/0x409/serialnumber"
+	mkdir -p "$G/configs/c.1/strings/0x409"
+	echo "Mamuthka hang" > "$G/configs/c.1/strings/0x409/configuration"
+	echo 500 > "$G/configs/c.1/MaxPower"
+	echo 0x80 > "$G/configs/c.1/bmAttributes"
+
+	if [ "$2" = 1 ]; then
+		F="$G/functions/ecm.hang"
+		mkdir "$F" || return 1
+		# Állandó MAC-ek (helyi adminisztrálású), az ifname-et NEM olvassuk.
+		echo 02:4d:41:4d:00:01 > "$F/dev_addr"
+		echo 02:4d:41:4d:00:02 > "$F/host_addr"
+		ln -s "$F" "$G/configs/c.1/" || return 1
+	fi
+	F="$G/functions/uac2.hang"
+	mkdir "$F" || return 1
+	echo 3 > "$F/p_chmask"; echo 48000 > "$F/p_srate"; echo 2 > "$F/p_ssize"
+	echo 3 > "$F/c_chmask"; echo 48000 > "$F/c_srate"; echo 2 > "$F/c_ssize"
+	ln -s "$F" "$G/configs/c.1/" || return 1
+	return 0
+}
+
+be() {
+	name=g_hang_net; ecm=1
+	[ "${1:-}" = "--csak-hang" ] && { name=g_hang; ecm=0; }
+
+	[ -w "$PARAM" ] || die "a kernelben nincs $PARAM (0018 patch) – nem kapcsolok át"
+	[ -d "$CFG" ] || die "nincs configfs usb_gadget ($CFG)"
+	UDC="$(udc_name)"; [ -n "$UDC" ] || die "nincs UDC"
+	for g in "$CFG"/*/; do
+		[ -e "$g/UDC" ] || continue
+		[ -n "$(cat "$g/UDC" 2>/dev/null)" ] && die "már be van kapcsolva: $(basename "$g") (előbb: ki)"
+	done
+
+	# 1. A teljes gadget összeállítása MÉG a g_ether elengedése előtt: ha a
+	#    kernelben nincs uac2, itt megállunk, és a hálózat érintetlen.
+	make_gadget "$name" "$ecm" || die "a gadget nem hozható létre (nincs uac2 a kernelben?) – a g_ether marad"
+
+	# 2. g_ether le az UDC-ről (= rmmod g_ether); az usb0 eltűnik.
+	say "g_ether lecsatolása ($UDC, eddig: $(udc_owner))"
+	echo 0 > "$PARAM" || die "udc_bound=0 nem sikerült"
+	wait_iface_gone || say "figyelem: a régi gadget-interfész még látszik"
+
+	# 3. Az új gadget az UDC-re.
+	say "$name bekötése: $UDC"
+	if ! echo "$UDC" > "$CFG/$name/UDC"; then
+		say "a bekötés nem sikerült – g_ether vissza"
+		echo 1 > "$PARAM"
+		wait_iface && restart_net
+		exit 1
+	fi
+	say "UDC: $(udc_owner), otg: $(cat "/sys/class/udc/$UDC/device/state" 2>/dev/null)"
+
+	if [ "$ecm" = 1 ]; then
+		wait_iface && say "hálózat: $(gadget_iface)" || say "figyelem: nincs ECM-interfész"
+		restart_net
+	fi
+	c="$(uac2_card)"
+	[ -n "$c" ] && say "UAC2 hangkártya: card $c (hw:UAC2Gadget)" || say "figyelem: UAC2 hangkártya nem látszik"
+	echo "Ha a host nem látja az eszközt: mamuthka-usb-hang ujracsatlakozas (vagy kábel ki-be)."
+}
+
+ki() {
+	[ -w "$PARAM" ] || die "a kernelben nincs $PARAM"
+	changed=0
+	for g in "$CFG"/*/; do
+		[ -e "$g/UDC" ] || continue
+		[ -n "$(cat "$g/UDC" 2>/dev/null)" ] || continue
+		c="$(uac2_card)"
+		if [ -n "$c" ] && command -v fuser >/dev/null; then
+			h="$(fuser /dev/snd/pcmC${c}D0p /dev/snd/pcmC${c}D0c 2>/dev/null)"
+			[ -n "$h" ] && say "figyelem: a UAC2 PCM nyitva (PID: $h) – a lecsatolás megvárja a bezárását"
+		fi
+		say "$(basename "$g") lecsatolása"
+		changed=1
+		# A g_audio_cleanup → snd_card_free megvárja, hogy minden nyitott
+		# hangeszköz-fájl bezáródjon (a PipeWire a kártya eltűnésekor zár).
+		echo "" > "$g/UDC" || say "a lecsatolás hibát adott: $(basename "$g")"
+	done
+	# g_ether vissza: ha az UDC szabad, azonnal bindol (= insmod g_ether).
+	if [ "$(cat "$PARAM")" != 1 ]; then
+		say "g_ether vissza"
+		echo 1 > "$PARAM" || die "udc_bound=1 nem sikerült"
+		changed=1
+	fi
+	[ "$changed" = 1 ] || { say "nincs mit kikapcsolni (a g_ether foglalja az UDC-t)"; return 0; }
+	wait_iface || say "figyelem: nincs gadget-interfész"
+	restart_net
+	say "UDC: $(udc_owner)"
+}
+
+allapot() {
+	echo "UDC: $(udc_name) → $(udc_owner)"
+	echo "g_ether udc_bound: $(cat "$PARAM" 2>/dev/null || echo 'nincs (régi kernel)')"
+	for g in "$CFG"/*/; do
+		[ -e "$g/UDC" ] && echo "configfs $(basename "$g"): UDC='$(cat "$g/UDC")'"
+	done
+	echo "gadget-interfész: $(gadget_iface || echo nincs)"
+	echo "UAC2 hangkártya: $(uac2_card || true)"
+	echo "otg: $(cat "/sys/class/udc/$(udc_name)/device/state" 2>/dev/null), b_sess: $(cat "/sys/class/udc/$(udc_name)/device/b_sess" 2>/dev/null)"
+}
+
+ujracsatlakozas() {
+	B="/sys/class/udc/$(udc_name)/device/b_sess"
+	[ -w "$B" ] || die "nincs b_sess"
+	say "b_sess 0 → 1"
+	echo 0 > "$B"; sleep 1; echo 1 > "$B"
+}
+
+case "${1:-allapot}" in
+allapot) allapot; exit 0 ;;
+be|ki|ujracsatlakozas) ;;
+*) echo "Használat: $0 be [--csak-hang] | ki | allapot | ujracsatlakozas" >&2; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] || die "rootként futtasd (sudo)"
+exec 9>"$LOCK"
+flock -n 9 || die "már fut egy példány"
+cmd="$1"; shift
+"$cmd" "$@"

@@ -1,0 +1,125 @@
+From: Mamuthka linux
+Subject: [PATCH] usb: gadget: legacy g_ether: built-in gadget can release the UDC
+
+CONFIG_USB_ETH=y (the boot-time USB network, 172.16.42.1) binds the only
+UDC (13200000.dwc3) at 1 s and keeps it forever: a built-in legacy gadget
+has no unbind interface, so a configfs gadget (for example ECM + UAC2 for
+"USB microphone" mode) gets -EBUSY on UDC write.
+
+Add a writable module parameter that runs the module_exit/module_init pair
+of a modular g_ether at run time:
+
+  echo 0 > /sys/module/g_ether/parameters/udc_bound   # release the UDC
+  echo 1 > /sys/module/g_ether/parameters/udc_bound   # claim it again
+
+usb_composite_unregister()/usb_composite_probe() are the upstream rmmod /
+insmod paths; eth_unbind() already frees every function instance and the
+usb0 net_device.  The default is 1 and eth_init() probes exactly as
+module_usb_composite_driver() did, so nothing changes unless the
+parameter is written.  If another gadget owns the UDC when 1 is written,
+the udc core keeps g_ether pending and binds it when that gadget leaves.
+A registered flag prevents a second usb_gadget_unregister_driver() (the
+4.14 core would list_del() a pending entry twice).
+
+---
+diff --git a/drivers/usb/gadget/legacy/ether.c b/drivers/usb/gadget/legacy/ether.c
+index 25a2c2e..71c0ef6 100644
+--- a/drivers/usb/gadget/legacy/ether.c
++++ b/drivers/usb/gadget/legacy/ether.c
+@@ -479,7 +479,95 @@ static struct usb_composite_driver eth_driver = {
+ 	.unbind		= eth_unbind,
+ };
+ 
+-module_usb_composite_driver(eth_driver);
++/*
++ * Mamuthka linux: the built-in g_ether can give the UDC back at run time.
++ *
++ * A built-in legacy gadget owns the UDC from boot until shutdown, so a
++ * configfs gadget (e.g. ECM + UAC2) can never be bound.  The writable
++ * parameter /sys/module/g_ether/parameters/udc_bound releases it (0) and
++ * claims it again (1).  This is exactly the module_exit()/module_init()
++ * pair a modular g_ether would run on rmmod/insmod; nothing else changes,
++ * the default (1) keeps the boot-time behaviour byte for byte.
++ *
++ * If another gadget owns the UDC when 1 is written, the udc core puts
++ * g_ether on its pending list; it binds automatically as soon as that
++ * gadget is unbound (usb_gadget_unregister_driver -> check_pending...).
++ *
++ * eth_registered tracks "probed (bound or pending)": the 4.14 udc core
++ * list_del()s the pending entry unconditionally, so unregistering twice
++ * would corrupt the list - never call it unless registered.
++ */
++static DEFINE_MUTEX(eth_udc_lock);
++static bool eth_registered;
++static bool eth_initialized;
++static bool eth_want_udc = true;
++
++static int eth_udc_bound_set(const char *val, const struct kernel_param *kp)
++{
++	bool want;
++	int ret;
++
++	ret = strtobool(val, &want);
++	if (ret)
++		return ret;
++
++	mutex_lock(&eth_udc_lock);
++	eth_want_udc = want;
++	/* Early (command line) parsing: only remember it for eth_init(). */
++	if (!eth_initialized)
++		goto out;
++	if (want && !eth_registered) {
++		ret = usb_composite_probe(&eth_driver);
++		if (!ret)
++			eth_registered = true;
++		pr_info("g_ether: udc_bound=1 (%d)\n", ret);
++	} else if (!want && eth_registered) {
++		usb_composite_unregister(&eth_driver);
++		eth_registered = false;
++		pr_info("g_ether: udc_bound=0, UDC released\n");
++	}
++out:
++	mutex_unlock(&eth_udc_lock);
++	return ret;
++}
++
++static int eth_udc_bound_get(char *buffer, const struct kernel_param *kp)
++{
++	return sprintf(buffer, "%d\n", eth_registered ? 1 : 0);
++}
++
++static const struct kernel_param_ops eth_udc_bound_ops = {
++	.set = eth_udc_bound_set,
++	.get = eth_udc_bound_get,
++};
++module_param_cb(udc_bound, &eth_udc_bound_ops, NULL, 0644);
++MODULE_PARM_DESC(udc_bound, "1: g_ether owns the UDC (default), 0: release it");
++
++static int __init eth_init(void)
++{
++	int ret = 0;
++
++	mutex_lock(&eth_udc_lock);
++	eth_initialized = true;
++	if (eth_want_udc) {
++		ret = usb_composite_probe(&eth_driver);
++		if (!ret)
++			eth_registered = true;
++	}
++	mutex_unlock(&eth_udc_lock);
++	return ret;
++}
++module_init(eth_init);
++
++static void __exit eth_exit(void)
++{
++	mutex_lock(&eth_udc_lock);
++	if (eth_registered)
++		usb_composite_unregister(&eth_driver);
++	eth_registered = false;
++	mutex_unlock(&eth_udc_lock);
++}
++module_exit(eth_exit);
+ 
+ MODULE_DESCRIPTION(PREFIX DRIVER_DESC);
+ MODULE_AUTHOR("David Brownell, Benedikt Spanger");
