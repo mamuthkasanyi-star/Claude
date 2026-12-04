@@ -73,7 +73,8 @@ uac2_card() { awk '/UAC2_Gadget|UAC2Gadget/ { print $1; exit }' /proc/asound/car
 # Gadget létrehozása (csak ha még nincs). $1 = könyvtárnév, $2 = 1: ECM is.
 make_gadget() {
 	G="$CFG/$1"
-	[ -d "$G/configs/c.1" ] && return 0
+	# Kész, ha a uac2 már be van linkelve (félbemaradt létrehozást folytatunk).
+	[ -e "$G/configs/c.1/uac2.hang" ] && return 0
 	say "configfs gadget létrehozása: $1 (ECM=$2)"
 	mkdir -p "$G" || return 1
 	# Linux Foundation „Multifunction Composite Gadget”; így a host nem
@@ -97,14 +98,16 @@ make_gadget() {
 
 	if [ "$2" = 1 ]; then
 		F="$G/functions/ecm.hang"
-		mkdir "$F" || return 1
-		# Állandó MAC-ek (helyi adminisztrálású), az ifname-et NEM olvassuk.
-		echo 02:4d:41:4d:00:01 > "$F/dev_addr"
-		echo 02:4d:41:4d:00:02 > "$F/host_addr"
-		ln -s "$F" "$G/configs/c.1/" || return 1
+		if [ ! -d "$F" ]; then
+			mkdir "$F" || return 1
+			# Állandó MAC-ek (helyi adminisztrálású), az ifname-et NEM olvassuk.
+			echo 02:4d:41:4d:00:01 > "$F/dev_addr"
+			echo 02:4d:41:4d:00:02 > "$F/host_addr"
+		fi
+		[ -e "$G/configs/c.1/ecm.hang" ] || ln -s "$F" "$G/configs/c.1/" || return 1
 	fi
 	F="$G/functions/uac2.hang"
-	mkdir "$F" || return 1
+	[ -d "$F" ] || mkdir "$F" || return 1
 	echo 3 > "$F/p_chmask"; echo 48000 > "$F/p_srate"; echo 2 > "$F/p_ssize"
 	echo 3 > "$F/c_chmask"; echo 48000 > "$F/c_srate"; echo 2 > "$F/c_ssize"
 	ln -s "$F" "$G/configs/c.1/" || return 1
